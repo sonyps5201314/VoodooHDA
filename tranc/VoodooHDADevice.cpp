@@ -207,6 +207,7 @@ bool VoodooHDADevice::init(OSDictionary *dict)
 	extern kmod_info_t kmod_info;
 	mVerbose = 0;
 	mFBNotifier = NULL;
+	mNotificationObj = NULL;
 	mNumHDMIEngines = 0;
 	bzero(mHDMIEngines, sizeof(mHDMIEngines));
 //	IOLog("VoodooHDA DBG: init() called, dict=%p\n", dict);
@@ -706,6 +707,8 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 //	logMsg("deviceId: %08lx, subDeviceId: %08lx\n", mDeviceId, mSubDeviceId);
 
 	vendorId = mDeviceId & 0xffff;
+	if (vendorId == INTEL_VENDORID)
+		mNotificationObj = installVoodooHDAMatchedNotificationHandlers();
 	if (vendorId == INTEL_VENDORID) {
 		/* TCSEL -> TC0 */
 		UInt8 value = mPciNub->configRead8(0x44);
@@ -778,6 +781,10 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	enableMsgBuffer(true);
 //	logMsg("Scanning HDA codecs...\n");
 	scanCodecs();
+	/* Intel display codec: the timer polls for a display coming up (intelHdmiPollPresence) */
+	for (int i = 0; i < HDAC_CODEC_MAX; i++)
+		if (mCodecs[i] && mCodecs[i]->intelVendorNid && mTimerSource)
+			mTimerSource->enable();
 	enableMsgBuffer(false);
 	UNLOCK();
 	for (int n = 0; n < HDAC_CODEC_MAX; n++) {
@@ -865,6 +872,10 @@ void VoodooHDADevice::stop(IOService *provider)
 		mFBNotifier->stopMatching();
 		mFBNotifier->release();
 		mFBNotifier = NULL;
+	}
+	if (mNotificationObj) {
+		uninstallVoodooHDAMatchedNotificationHandlers(mNotificationObj);
+		mNotificationObj = NULL;
 	}
 
 	disableEventSources();
@@ -1028,10 +1039,20 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
         slot->mirrorCandidate = false;
         slot->mirroredActive = false;
         
+        /* RX5xx/Polaris HDMI safety: do not publish inactive/no-display
+         * HDMI engines at boot.  Keep the slot retained for later hot-plug/ELD
+         * activation, but only publish the IOAudioEngine when the pin reports
+         * real presence (or AMD cached ELD presence).  This keeps CoreAudio
+         * from creating "no display" HDMI outputs and avoids extra GPU/HDMI
+         * churn during display init. */
+        bool atiHDMI = isAtiHdmiCodec(codec);
+        
         audioEngine->retain(); // Удерживаем ссылку для нашего массива
         
         // 🔧 СТРОГАЯ ПРОВЕРКА: и presence, и валидный ELD
         UInt32 pinSense = sendCommand(HDA_CMD_GET_PIN_SENSE(codec->cad, hdmiPin), codec->cad);
+        
+        if (!atiHDMI && pinSense == HDAC_INVALID) pinSense = 0U;
         bool hasPresence = (pinSense & (1U << 31)) != 0;
         bool eldValid = (pinSense & HDA_CMD_GET_PIN_SENSE_ELD_VALID) != 0;
                 
@@ -1041,14 +1062,6 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
         
         logMsg("VoodooHDA DBG: HDMI pin=0x%x pinSense=0x%08x presence=%d eldValid=%d hasEdidEld=%d\n",
               hdmiPin, (unsigned)pinSense, hasPresence, eldValid, hasEdidEld);
-        
-        /* RX5xx/Polaris HDMI safety: do not publish inactive/no-display
-         * HDMI engines at boot.  Keep the slot retained for later hot-plug/ELD
-         * activation, but only publish the IOAudioEngine when the pin reports
-         * real presence (or AMD cached ELD presence).  This keeps CoreAudio
-         * from creating "no display" HDMI outputs and avoids extra GPU/HDMI
-         * churn during display init. */
-        bool atiHDMI = isAtiHdmiCodec(codec);
         
         /* RX5xx/Polaris connected-only policy:
          * Do not publish ATI/AMD HDMI engines one-by-one while the parser is
@@ -2361,6 +2374,7 @@ void VoodooHDADevice::updateHDMIEnginePresence()
     }
     pinSenses[i] = sendCommand(HDA_CMD_GET_PIN_SENSE(slot->cad, slot->pinNid), slot->cad);
  //   Codec *codec = mCodecs[slot->cad];
+    if (pinSenses[i] == HDAC_INVALID) pinSenses[i] = 0U;
     bool hasPresence = (pinSenses[i] & (1U << 31)) != 0;
  //   bool eldValid = (pinSenses[i] & HDA_CMD_GET_PIN_SENSE_ELD_VALID) != 0;
 
@@ -2436,17 +2450,25 @@ void VoodooHDADevice::updateHDMIEnginePresence()
   if (legacyPolarisRecovery) {
     haveVisiblePin = false;
     visiblePin = (nid_t)-1;
-    for (int pass = 0; pass < 2 && !haveVisiblePin; pass++) {
-      for (int i = 0; i < hdmiEngineCount; i++) {
-        HDMIEngineSlot *slot = &mHDMIEngines[i];
-        Codec *codec = (slot->cad >= 0 && slot->cad < HDAC_CODEC_MAX) ? mCodecs[slot->cad] : NULL;
-        if (!slot->engine || !codec || !isAtiHdmiCodec(codec))
-          continue;
-        if (pass == 0 && !presence[i])
-          continue;
-        visiblePin = slot->pinNid;
-        haveVisiblePin = true;
-        break;
+    // 🔧 FIX: Сначала используем preferredPin из framebuffer notifier (обычно pin=9)
+    if (havePreferredPin) {
+      visiblePin = preferredPin;
+      haveVisiblePin = true;
+      if (mVerbose >= 1)
+        IOLog("VoodooHDA ATI DBG: legacy Polaris using preferredPin=%d from framebuffer\n", visiblePin);
+    } else {
+      for (int pass = 0; pass < 2 && !haveVisiblePin; pass++) {
+        for (int i = 0; i < hdmiEngineCount; i++) {
+          HDMIEngineSlot *slot = &mHDMIEngines[i];
+          Codec *codec = (slot->cad >= 0 && slot->cad < HDAC_CODEC_MAX) ? mCodecs[slot->cad] : NULL;
+          if (!slot->engine || !codec || !isAtiHdmiCodec(codec))
+            continue;
+          if (pass == 0 && !presence[i])
+            continue;
+          visiblePin = slot->pinNid;
+          haveVisiblePin = true;
+          break;
+        }
       }
     }
     if (haveVisiblePin && mVerbose >= 1)
@@ -2504,6 +2526,28 @@ void VoodooHDADevice::updateHDMIEnginePresence()
     
     bool hasPresence = effectivePresence;
     
+    if (hasPresence && mNotificationObj) {
+	    const char* monitorName = static_cast<const char*>(NULL);
+	    uint32_t connectorType = 0U;
+	    uint32_t mask = getMonitorNameAndConnectorType(mNotificationObj, slot->cad, slot->pinNid, &monitorName, &connectorType);
+	    if (mask & 3U) {
+		    IOReturn ret;
+		    uint32_t portType = (connectorType == 0x400U ? kIOAudioDeviceTransportTypeDisplayPort : kIOAudioDeviceTransportTypeHdmi);
+		    logMsg("VoodooHDA HDMI: mask 0x%x, Monitor Name %s, Connector Type 0x%x\n", mask, monitorName, connectorType);
+		    slot->engine->setPinNameForDigital(monitorName, portType, mask);
+
+		    if (!slot->activated) {
+			    if (!(mask & 1U))
+				    (void) setHDMIEngineDisplayName(mFBNotifier, slot, false);
+			    logMsg("VoodooHDA DBG: HDMI hot-plug: activating engine for pin=%d\n", slot->pinNid);
+			    ret = activateAudioEngine(slot->engine);
+			    logMsg("VoodooHDA DBG: HDMI hot-plug: activateAudioEngine ret=0x%x\n", ret);
+			    if (ret == kIOReturnSuccess)
+				    slot->activated = true;
+			    continue;
+		    }
+	    }
+    }
     if (hasPresence && !slot->activated) {
       (void) setHDMIEngineDisplayName(mFBNotifier, slot, false);
       if (mVerbose >= 1)
@@ -2755,6 +2799,10 @@ void VoodooHDADevice::timeoutOccurred(OSObject *owner, IOTimerEventSource *sourc
   if (device->mVerbose >= 4)
     device->logMsg("total interrupts: %lld (%lld channel interrupts)\n", device->mTotalInt,
 			device->mTotalChanInt);
+
+	device->lock(__FUNCTION__);
+	device->intelHdmiPollPresence();
+	device->unlock(__FUNCTION__);
 
 	source->setTimeoutMS(10000);
 }
@@ -3354,6 +3402,53 @@ UInt8 calculateStripectl(UInt8 globalSDO, UInt8 stripecap, UInt16 format)
 /*******************************************************************************************/
 /*******************************************************************************************/
 
+/*
+ * Intel display codecs do not deliver tagged unsolicited responses when a
+ * display comes up, and the display is usually brought up after the codec
+ * probe, so HDMI engines stay deferred. Called from the timer with mLock
+ * held: activate the Intel HDMI engines whose pin now reports presence.
+ */
+void VoodooHDADevice::intelHdmiPollPresence()
+{
+	for (int i = 0; i < mNumHDMIEngines && i < 16; i++) {
+		HDMIEngineSlot *slot = &mHDMIEngines[i];
+		if (slot->activated || slot->cad < 0 || slot->cad >= HDAC_CODEC_MAX || !mCodecs[slot->cad] ||
+				!mCodecs[slot->cad]->intelVendorNid)
+			continue;
+		UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(slot->cad, slot->pinNid), slot->cad);
+		if (sense == HDAC_INVALID || !(sense & (1U << 31)))
+			continue;
+		/* Same steps as updateHDMIEnginePresence() uses to activate one engine */
+		(void) setHDMIEngineDisplayName(NULL, slot, false);
+		Widget *widget = slot->channel ? widgetGet(slot->channel->funcGroup, slot->pinNid) : NULL;
+		if (widget)
+			slot->engine->mPortType = HDA_PARAM_PIN_CAP_DP(widget->pin.cap) ?
+					kIOAudioDeviceTransportTypeDisplayPort : kIOAudioDeviceTransportTypeHdmi;
+		if (activateAudioEngine(slot->engine) == kIOReturnSuccess)
+			slot->activated = true;
+	}
+}
+
+/*
+ * The Intel display codec is reset when the display is brought up, after
+ * the probe, and its widgets are left in D3. Before each stream, put the
+ * converter and pin in D0.
+ */
+void VoodooHDADevice::intelHdmiPrepareStream(Channel *channel)
+{
+	Codec *codec = channel->funcGroup->codec;
+	nid_t cad = codec->cad;
+	nid_t pin = getHDMIPinForChannel(channel);
+
+	if (!codec->intelVendorNid)
+		return;
+
+	for (int i = 0; channel->io[i] != -1; i++)
+		sendCommand(HDA_CMD_SET_POWER_STATE(cad, channel->io[i], HDA_CMD_POWER_STATE_D0), cad);
+	if (pin != (nid_t)-1)
+		sendCommand(HDA_CMD_SET_POWER_STATE(cad, pin, HDA_CMD_POWER_STATE_D0), cad);
+}
+
 void VoodooHDADevice::streamSetup(Channel *channel)
 {
 	AudioAssoc *assoc = &channel->funcGroup->audio.assocs[channel->assocNum];
@@ -3404,6 +3499,8 @@ void VoodooHDADevice::streamSetup(Channel *channel)
 	if (channel->format & AFMT_AC3)
 		digFormat |= HDA_CMD_SET_DIGITAL_CONV_FMT1_NAUDIO;
 	
+	intelHdmiPrepareStream(channel);
+
 	writeData16(channel->off + HDAC_SDFMT, format);
     
 	/* AppleGFXHDA never uses stripe mode for HDMI audio.  Stripe causes
@@ -3468,6 +3565,26 @@ void VoodooHDADevice::streamSetup(Channel *channel)
 
 		chn += cchn + 1;
 	}
+
+	intelHdmiFinishStream(channel);
+}
+
+/*
+ * The display codec reset also clears the pin's output enable and leaves its
+ * amp muted. After stream setup, enable the pin output and unmute it, as
+ * AppleHDA does last (recorded on macOS Sequoia, where HDMI audio works).
+ */
+void VoodooHDADevice::intelHdmiFinishStream(Channel *channel)
+{
+	Codec *codec = channel->funcGroup->codec;
+	nid_t cad = codec->cad;
+	nid_t pin = getHDMIPinForChannel(channel);
+
+	if (!codec->intelVendorNid || pin == (nid_t)-1)
+		return;
+
+	sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, pin, 0x40), cad);
+	sendCommand(HDA_CMD_SET_AMP_GAIN_MUTE(cad, pin, 0xb000), cad);
 }
 
 void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, AudioAssoc *assoc, int totalchn, int totalext)
@@ -3479,6 +3596,7 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 	nid_t nid_pin;
 	Widget *widget_pin;
 	bool atiCodec = isAtiHdmiCodec(funcGroup->codec);
+	bool isDP_conn, useStandardPath = true;
 	IOLog("VoodooHDA HDMI: streamSetup dac=%d ati=%d totalchn=%d totalext=%d codec=0x%04x:0x%04x\n",
 		  dac, atiCodec, totalchn, totalext, funcGroup->codec->vendorId, funcGroup->codec->deviceId);
 
@@ -3507,7 +3625,7 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 			!HDA_PARAM_PIN_CAP_HDMI(widget_pin->pin.cap))
 			continue;
     
-    bool isDP_conn = widget_pin->eld != NULL && widget_pin->eld_len >= 6 && ((widget_pin->eld[5] >> 2) & 0x3) == 1;
+    isDP_conn = widget_pin->eld != NULL && widget_pin->eld_len >= 6 && ((widget_pin->eld[5] >> 2) & 0x3) == 1;
 
 		/*
 		 * The default mapping is 0x00, 0x11, 0x32, 0x23, 0x44, 0x55, 0x66, 0x77
@@ -3524,9 +3642,21 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 		if (atiCodec && mFBNotifier)
 			mFBNotifier->ensureAudioPipeEnabled(cad, nid_pin);
 
+    if (atiCodec) {
     logMsg("VoodooHDA HDMI: streamSetup nid_pin=%d dac=%d eld_len=%d (before re-read) pinCap=0x%08x\n",
 			  nid_pin, dac, widget_pin->eld_len, (unsigned)widget_pin->pin.cap);
-    hdaa_eld_handler(widget_pin);
+      
+      // 🔧 FIX: Не вызывать hdaa_eld_handler, если ELD уже успешно получен из Framebuffer.
+      // AMD кодеки часто отдают presence=0 на ранних этапах streamSetup, что приводит
+      // к затиранию корректного ELD, внедренного через VoodooHDAFramebufferNotifier.
+      if (widget_pin->eld_len == 0) {
+        logMsg("VoodooHDA HDMI: nid=%d ELD is empty, attempting hdaa_eld_handler fallback\n", nid_pin);
+        hdaa_eld_handler(widget_pin);
+      } else {
+        logMsg("VoodooHDA HDMI: nid=%d preserving existing FRAMEBUFFER ELD (len=%d), skipping hdaa_eld_handler\n", nid_pin, widget_pin->eld_len);
+      }
+
+//    hdaa_eld_handler(widget_pin);
     logMsg("VoodooHDA HDMI: streamSetup nid_pin=%d eld_len=%d (after re-read)\n",
 			  nid_pin, widget_pin->eld_len);
 
@@ -3539,10 +3669,11 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 		 * so we try standard first. This is critical for DP→HDMI adapters.
 		 */
 		UInt32 dipSizeTest = sendCommand(HDA_CMD_GET_HDMI_DIP_SIZE(cad, nid_pin, 0x00), cad);
-		bool useStandardPath = (dipSizeTest != HDA_INVALID) && ((dipSizeTest & 0xff) > 0);
+		useStandardPath = (dipSizeTest != HDA_INVALID) && ((dipSizeTest & 0xff) > 0);
 
     logMsg("VoodooHDA HDMI: streamSetup nid_pin=%d DIP_SIZE(0x00)=0x%08x -> useStandard=%d ati=%d\n",
 			  nid_pin, (unsigned)dipSizeTest, useStandardPath, atiCodec);
+    }
 
     int ca = 0;
     uint8_t spkalloc = 0;
@@ -3713,7 +3844,8 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte1), cad);  /* type: Audio */
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte2), cad);  /* version */
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte3), cad);  /* length */
-        sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, csum), cad);  /* checksum */
+        if (!isDP_conn)
+            sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, csum), cad);  /* checksum */
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, pb0), cad);   /* CC */
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, 0x00), cad);  /* CT/SF/SS */
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, 0x00), cad);  /* format */
@@ -3786,10 +3918,12 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 		
 		/* Write HDMI/DisplayPort audio infoframe. */
 		sendCommand(HDA_CMD_SET_HDMI_DIP_INDEX(cad, nid_pin, 0x00), cad);
-		/*
-		 * Need Valid ELD to tell between DP or HDMI
-		 */
-//		bool isDP_conn = widget_pin->eld != NULL && widget_pin->eld_len >= 6 && ((widget_pin->eld[5] >> 2) & 0x3) == 1;
+    if (mNotificationObj) {
+	    uint32_t connectorType = 0U;
+	    uint32_t mask = getMonitorNameAndConnectorType(mNotificationObj, cad, nid_pin, static_cast<const char**>(NULL), &connectorType);
+	    if (mask & 2U)
+			isDP_conn = (connectorType == 0x400U);
+    }
     logMsg("VoodooHDA HDMI: nid_pin=%d infoframe: eld_len=%d conn_type=%s ca=0x%02x totalchn=%d\n",
 			  nid_pin, widget_pin->eld_len, isDP_conn ? "DP" : "HDMI",
 			  ca, totalchn);
@@ -3802,9 +3936,11 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte2), cad);
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte3), cad);
 
-    csum = 0;
-    csum -= byte1 + byte2 + byte3 + (totalchn - 1) + ca;
-    sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, csum), cad);
+    if (!isDP_conn) {
+        csum = 0;
+        csum -= byte1 + byte2 + byte3 + (totalchn - 1) + ca;
+        sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, csum), cad);
+    }
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, totalchn - 1), cad);
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, 0x00), cad);
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, 0x00), cad);
